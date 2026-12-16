@@ -1,10 +1,12 @@
 """Meeting recorder: records calls on this PC and transcribes them locally.
 
 How it works
-- Windows logs which apps hold the microphone (CapabilityAccessManager registry key).
+- It asks the Windows audio engine which apps have an active microphone stream (and also
+  reads the CapabilityAccessManager registry key, which recent Windows builds don't reliably fill).
   A call is "on" while a meeting app (Teams, Zoom) holds the mic, or while a browser
   holds it and one of that browser's windows has a meeting title ("... Microsoft Teams",
-  "Meet - ...").
+  "Meet - ..."). A meeting app that lets go of the mic but still plays call audio (muted)
+  keeps the call on.
 - During a call it records two tracks: the default microphone ("me") and the
   loopback of every output device ("others").
 - When the call releases the mic it transcribes both tracks with faster-whisper and
@@ -55,6 +57,13 @@ def setup_logging(console):
     for noisy in ("httpx", "httpx2", "anthropic", "huggingface_hub", "faster_whisper"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
+    # Under pythonw stderr goes nowhere, so a thread that dies would leave no trace: log it.
+    def log_thread_crash(args):
+        if args.exc_type is not SystemExit:
+            log.error("thread %s crashed", getattr(args.thread, "name", "?"),
+                      exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+    threading.excepthook = log_thread_crash
+
 
 def add_cuda_dll_dirs():
     """ctranslate2 loads cuBLAS/cuDNN at runtime; they come from the nvidia-* wheels."""
@@ -99,8 +108,8 @@ def _holds_mic(key):
     return start != 0 and stop == 0
 
 
-def mic_users():
-    """Apps holding the microphone right now, lower-case: packaged family names and exe names."""
+def registry_mic_users():
+    """Apps the Windows privacy log in the registry shows holding the microphone, lower-case."""
     import winreg
     users = set()
     for path, exe_names in ((MIC_KEY, False), (MIC_KEY + r"\NonPackaged", True)):
@@ -121,6 +130,101 @@ def mic_users():
         except OSError:
             pass
     return users
+
+
+_kernel32 = None
+
+
+def package_family(pid):
+    """The MSIX package family of a process (e.g. MSTeams_8wekyb3d8bbwe), or None."""
+    global _kernel32
+    import ctypes.wintypes as wt
+    if _kernel32 is None:
+        lib = ctypes.WinDLL("kernel32", use_last_error=True)
+        lib.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        lib.OpenProcess.restype = wt.HANDLE
+        lib.GetPackageFamilyName.argtypes = [wt.HANDLE, ctypes.POINTER(wt.UINT), wt.LPWSTR]
+        lib.GetPackageFamilyName.restype = wt.LONG
+        lib.CloseHandle.argtypes = [wt.HANDLE]
+        _kernel32 = lib
+    handle = _kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        size = wt.UINT(0)
+        if _kernel32.GetPackageFamilyName(handle, ctypes.byref(size), None) != 122:  # ERROR_INSUFFICIENT_BUFFER
+            return None  # 15700: the process isn't packaged
+        buf = ctypes.create_unicode_buffer(size.value)
+        if _kernel32.GetPackageFamilyName(handle, ctypes.byref(size), buf) != 0:
+            return None
+        return buf.value
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def process_ids(pid):
+    """Lower-case exe name and package family of a process; empty if it is gone."""
+    import psutil
+    try:
+        ids = {psutil.Process(pid).name().lower()}
+    except Exception:
+        return set()
+    family = package_family(pid)
+    if family:
+        ids.add(family.lower())
+    return ids
+
+
+AUDIO_SESSION_ACTIVE = 1
+_session_errors_logged = set()
+
+
+def audio_session_users(capture=True):
+    """Apps with an active audio stream right now, lower-case: exe names and package families.
+
+    capture=True: streams from any microphone; False: streams to any speaker. Every active
+    device counts, not only the default one. This process is left out."""
+    import comtypes
+    from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
+    from pycaw.constants import DEVICE_STATE, EDataFlow
+    from pycaw.pycaw import AudioUtilities
+    flow = EDataFlow.eCapture.value if capture else EDataFlow.eRender.value
+    pids = set()
+    try:
+        devices = AudioUtilities.GetDeviceEnumerator().EnumAudioEndpoints(flow, DEVICE_STATE.ACTIVE.value)
+        for i in range(devices.GetCount()):
+            try:
+                manager = devices.Item(i).Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None)
+                sessions = manager.QueryInterface(IAudioSessionManager2).GetSessionEnumerator()
+                for j in range(sessions.GetCount()):
+                    session = sessions.GetSession(j)
+                    if session is None:
+                        continue
+                    control = session.QueryInterface(IAudioSessionControl2)
+                    if control.GetState() == AUDIO_SESSION_ACTIVE:
+                        pids.add(control.GetProcessId())
+            except Exception:  # a device can go away mid-scan, e.g. a headset unplugged
+                if "device" not in _session_errors_logged:
+                    _session_errors_logged.add("device")
+                    log.warning("audio session check skipped a device", exc_info=True)
+        _session_errors_logged.discard("all")
+    except Exception:
+        if "all" not in _session_errors_logged:  # log once, not every poll
+            _session_errors_logged.add("all")
+            log.exception("audio session check failed")
+    users = set()
+    for pid in pids - {0, os.getpid()}:
+        users |= process_ids(pid)
+    return users
+
+
+def mic_users():
+    """Apps holding a microphone right now, lower-case: packaged family names and exe names.
+
+    The audio engine's active capture streams are the main source. The privacy log in the
+    registry is kept as a second source only: on Windows 11 build 26200 an app holding the
+    microphone left no trace there, so detection can't rely on it alone."""
+    return audio_session_users(capture=True) | registry_mic_users()
 
 
 _user32 = None
@@ -178,15 +282,31 @@ GENERIC_NAMES = {"", "chat", "calendar", "activity", "teams", "calls", "files", 
                  "meeting", "call", "microsoft teams", "apps", "onedrive", "communities"}
 
 
+# First part of a title of the new Teams main window, which shows one of these sections.
+TEAMS_SECTIONS = {"chat", "calendar", "activity", "teams", "calls", "files", "home", "apps", "onedrive",
+                  "communities", "copilot", "search", "settings", "people"}
+EMAIL = re.compile(r"[^\s@|]+@[^\s@|]+\.[^\s@|]+")
+
+
 def meeting_name(title):
     """'Weekly sync | Microsoft Teams - Work - Microsoft Edge' -> 'Weekly sync'; None if generic.
 
-    Only Teams titles carry the meeting's name; Google Meet titles carry a room code."""
+    Only Teams titles carry the meeting's name; Google Meet titles carry a room code.
+    The new Teams main window ('Chat | <open chat> | <org> | <email> | Microsoft Teams') names
+    whatever is open there, not the meeting, so it gives None. The '<org> | <email>' account
+    parts the new Teams adds to its titles are dropped."""
     if "microsoft teams" not in title.lower():
         return None
     name = re.split(r"(?:^|\s*[|\-–]\s*)Microsoft Teams", title, maxsplit=1, flags=re.I)[0]
     name = re.sub(r"^\(\d+\)\s*", "", name).strip()
-    parts = [p.strip() for p in name.split("|") if p.strip().lower() not in GENERIC_NAMES]
+    raw = [p.strip() for p in name.split("|")]
+    if len(raw) > 1 and raw[0].lower() in TEAMS_SECTIONS:
+        return None
+    for i, p in enumerate(raw):
+        if EMAIL.fullmatch(p):
+            raw = raw[:max(i - 1, 0)]
+            break
+    parts = [p for p in raw if p.lower() not in GENERIC_NAMES]
     name = " | ".join(parts)
     return None if name.lower() in GENERIC_NAMES else name
 
@@ -387,15 +507,23 @@ class Recording:
 
 # ---------------------------------------------------------------- transcription
 
+SILENCE_RMS = 0.0005  # -66 dBFS: room noise on a microphone, far below even quiet speech
+
+
 def is_hallucination(seg, audio):
     """Whisper invents text on noise and quiet stretches (often echoing the hotwords);
-    those segments score a low average log-probability."""
+    those segments score a low average log-probability. Near-silence is never speech,
+    however confident Whisper is: a silent microphone track (-74 dBFS) gave "Thank you."
+    with log-probability -0.56 and no-speech probability 0.00."""
     if seg.avg_logprob < -1.0 or seg.compression_ratio > 2.4:
         return True
     if seg.no_speech_prob > 0.6 and seg.avg_logprob < -0.5:
         return True
     clip = audio[int(seg.start * SAMPLE_RATE):int(seg.end * SAMPLE_RATE)]
-    return clip.size > 0 and float(np.sqrt(np.mean(clip ** 2))) < 0.003 and seg.avg_logprob < -0.7
+    if clip.size == 0:
+        return False
+    rms = float(np.sqrt(np.mean(clip ** 2)))
+    return rms < SILENCE_RMS or (rms < 0.003 and seg.avg_logprob < -0.7)
 
 
 def transcribe(tracks, cfg):
@@ -609,6 +737,7 @@ class Monitor:
         self.browser_mic_since = None
         self.browser_titles_logged = False
         self.released_at = None
+        self.kept_by_call_audio = False
         self.busy = ""  # "Transcribing…" or "Writing notes…" while the worker runs
         self.jobs = queue.Queue()
         self.quit = threading.Event()
@@ -721,6 +850,9 @@ class Monitor:
             if call_app or (browsers & rec.apps):
                 rec.apps |= call_app
                 self.released_at = None
+                self.kept_by_call_audio = False
+            elif self._call_audio_playing(rec):
+                self.released_at = None
             else:
                 if self.released_at is None:
                     self.released_at = (now, dt.datetime.now().astimezone())
@@ -737,6 +869,16 @@ class Monitor:
         if now - self.last_device_check >= 3:
             self.last_device_check = now
             rec.check_devices()
+
+    def _call_audio_playing(self, rec):
+        """True while a meeting app of this recording still plays audio after releasing the mic,
+        as an app may do while you are muted. Browsers don't count: any tab can play audio."""
+        apps = rec.apps & {a.lower() for a in self.cfg["always_record_apps"]}
+        playing = apps & audio_session_users(capture=False) if apps else set()
+        if playing and not self.kept_by_call_audio:
+            log.info("mic released but %s still plays call audio; still recording", sorted(playing))
+        self.kept_by_call_audio = bool(playing)
+        return bool(playing)
 
     def _announce_notes(self):
         """Toast once for each meeting whose notes are done (by this app or another tool)."""
@@ -790,38 +932,45 @@ class Monitor:
             rec.discard()
             log.info("recording discarded")
         self.released_at = None
+        self.kept_by_call_audio = False
         self.on_change()
 
     def _worker(self):
         while True:
             action, folder = self.jobs.get()
-            self.busy = "Transcribing…" if action == "transcribe" else "Writing notes…"
-            self.on_change()
             try:
-                if action == "transcribe":
-                    result = finalize(folder, self.cfg)
-                    if result and result["notes_pending"]:
-                        self.jobs.put(("notes", Path(result["folder"])))
-                    elif result:
-                        self.notify(f"Transcript ready: {result['title']} ({result['length']})")
-                else:
-                    summarize.process(folder, self.cfg)  # marks the meeting failed on errors
+                self._run_job(action, folder)
+            except Exception:  # the worker must survive, or no later meeting gets transcribed
+                log.exception("worker: %s of %s failed", action, folder)
+
+    def _run_job(self, action, folder):
+        self.busy = "Transcribing…" if action == "transcribe" else "Writing notes…"
+        self.on_change()
+        try:
+            if action == "transcribe":
+                result = finalize(folder, self.cfg)
+                if result and result["notes_pending"]:
+                    self.jobs.put(("notes", Path(result["folder"])))
+                elif result:
+                    self.notify(f"Transcript ready: {result['title']} ({result['length']})")
+            else:
+                summarize.process(folder, self.cfg)  # marks the meeting failed on errors
+        except Exception:
+            what = "transcription" if action == "transcribe" else "notes"
+            log.exception("%s failed for %s", what, folder)
+            try:
+                meta = read_json(Path(folder) / "meta.json")
+                meta["status"] = "failed"
+                meta["error"] = f"{what} failed; see recorder.log"
+                write_json(Path(folder) / "meta.json", meta)
             except Exception:
-                what = "transcription" if action == "transcribe" else "notes"
-                log.exception("%s failed for %s", what, folder)
-                try:
-                    meta = read_json(Path(folder) / "meta.json")
-                    meta["status"] = "failed"
-                    meta["error"] = f"{what} failed; see recorder.log"
-                    write_json(Path(folder) / "meta.json", meta)
-                except Exception:
-                    pass
-                if action == "transcribe":  # failed notes are announced by _announce_notes
-                    self.notify("Transcription failed. See recorder.log.")
-            finally:
-                self.busy = ""
-                self.on_change()
-                purge_old_audio(self.cfg)
+                pass
+            if action == "transcribe":  # failed notes are announced by _announce_notes
+                self.notify("Transcription failed. See recorder.log.")
+        finally:
+            self.busy = ""
+            self.on_change()
+            purge_old_audio(self.cfg)
 
     # tray actions
     def record_now(self):
@@ -894,17 +1043,36 @@ def run_tray(monitor):
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Quit", quit_app),
     )
-    icon = pystray.Icon("MeetingTranscripter", current_icon(), "Meeting Transcripter", menu)
+    shown = {"image": current_icon()}
+    icon = pystray.Icon("MeetingTranscripter", shown["image"], "Meeting Transcripter", menu)
+    # pystray is not thread-safe, and the monitor, worker and timer threads all update the icon:
+    # two threads replacing it at once destroy the same icon handle twice (WinError 1402), and
+    # that error used to kill the transcription worker. Serialize updates and never let one throw.
+    ui_lock = threading.Lock()
 
     def refresh():
-        icon.icon = current_icon()
-        icon.title = "Meeting Transcripter: " + monitor.status()
-        icon.update_menu()
+        with ui_lock:
+            try:
+                image = current_icon()
+                if image is not shown["image"]:
+                    icon.icon = image
+                    shown["image"] = image
+                icon.title = ("Meeting Transcripter: " + monitor.status())[:127]
+                icon.update_menu()
+            except Exception:
+                log.exception("tray icon update failed")
+
+    def notify(msg):
+        with ui_lock:
+            try:
+                icon.notify(msg, "Meeting Transcripter")
+            except Exception:
+                log.exception("tray notification failed: %s", msg)
 
     def setup(icon):
         icon.visible = True
         monitor.on_change = refresh
-        monitor.notify = lambda msg: icon.notify(msg, "Meeting Transcripter")
+        monitor.notify = notify
         threading.Thread(target=monitor.run, daemon=True).start()
         threading.Thread(target=lambda: [refresh() for _ in iter(lambda: monitor.quit.wait(30), True)],
                          daemon=True).start()
