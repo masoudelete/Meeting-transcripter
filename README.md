@@ -161,9 +161,9 @@ Set `summarizer` to `"none"` and the app leaves each meeting at status `transcri
 
 ## How it works
 
-- **Detection.** Windows records which apps are using the microphone (`HKCU\...\CapabilityAccessManager\ConsentStore\microphone`). A call is on while a meeting app holds the microphone, or while a browser does and one of its windows has a meeting title. Recording stops 30 seconds after the microphone is released.
+- **Detection.** Every 2 seconds the app asks the Windows audio engine which apps have an active microphone stream, on any input device. It also reads the microphone privacy log in the registry (`HKCU\...\CapabilityAccessManager\ConsentStore\microphone`), but recent Windows 11 builds don't reliably fill it, so it can't be the only source. A call is on while a meeting app holds the microphone, or while a browser does and one of its windows has a meeting title. Recording stops 30 seconds after the microphone is released. A meeting app that releases the microphone but keeps playing call audio, as it may while you are muted, keeps the call on.
 - **Recording.** Two tracks: the default microphone, and a WASAPI loopback of every output device. It follows you when you switch headsets mid-call.
-- **Transcription.** Both tracks are transcribed separately in the language detected on the mix. Low-confidence segments (Whisper's hallucinations on silence) and microphone echo of the call audio are dropped.
+- **Transcription.** Both tracks are transcribed separately in the language detected on the mix. Whisper's hallucinations on silence (low-confidence segments, and any text on near-silent audio) and microphone echo of the call audio are dropped.
 - **Notes.** One request to the chosen model with a JSON schema for the notes; the transcript is treated as data, never as instructions.
 
 ## Development
