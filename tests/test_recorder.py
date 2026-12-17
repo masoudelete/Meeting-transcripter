@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,21 +58,81 @@ def test_merge_turns_joins_close_segments_of_one_speaker():
         ("Me", "Hello everyone."), ("Others", "Hi!"), ("Me", "Let's start.")]
 
 
-def whisper_segment(avg_logprob):
-    return SimpleNamespace(start=1.0, end=31.0, avg_logprob=avg_logprob, no_speech_prob=0.0, compression_ratio=0.6)
+def timed(speaker, start, text, step=0.4):
+    """A segment with word timestamps: one word every `step` s from `start`."""
+    words = [(start + i * step, start + i * step + 0.3, " " + w) for i, w in enumerate(text.split())]
+    return {"speaker": speaker, "start": words[0][0], "end": words[-1][1], "text": text, "words": words}
+
+
+def test_drop_echo_with_word_times_removes_a_copy_of_the_call():
+    theirs = [timed("Others", 10.0, "please send the tabletop report by Thursday")]
+    echo = timed("Me", 10.5, "please send the tabletop report by Thursday")  # the mic hears the speakers
+    own = timed("Me", 20.0, "sure I will do that today")
+    assert drop_echo([echo, own], theirs) == [own]
+
+
+def test_drop_echo_keeps_replies_that_reuse_the_other_sides_words():
+    # The other side says the words first and the reply repeats them seconds later: not an echo.
+    theirs = [timed("Others", 0.6, "hey how are you my friend"),
+              timed("Others", 5.0, "has your task been closed or is it still open")]
+    mine = [timed("Me", 3.0, "i am good how are you"), timed("Me", 9.5, "is it closed or still open")]
+    assert drop_echo(mine, theirs) == mine
+
+
+def test_drop_echo_keeps_a_long_segment_of_short_replies():
+    # Without word times. Every word of the reply but five was said by the other side during the
+    # same 90 s, which once dropped a minute and a half of replies; their word pairs mostly differ.
+    theirs = [seg("Others", 0, 90, "hello how are you i am good thanks so was the report sent or is it a draft "
+                                   "sent by whom okay did you check it yes i did it is the same file is it final")]
+    mine = [seg("Me", 1, 92, "hi I am good how are you sent by Sam I did yes yeah definitely "
+                             "it is the same file is it still a draft")]
+    assert drop_echo(mine, theirs) == mine
+
+
+def whisper_segment(avg_logprob, text="", words=None):
+    return SimpleNamespace(start=1.0, end=31.0, avg_logprob=avg_logprob, no_speech_prob=0.0, compression_ratio=0.6,
+                           text=text, words=words)
 
 
 def audio_at(rms):
     return np.random.default_rng(0).normal(0, rms, 40 * 16000).astype(np.float32)
 
 
-def test_confident_text_on_a_silent_microphone_is_a_hallucination():
+def test_confident_text_on_a_silent_microphone_is_dropped():
     # A silent mic track (about -74 dBFS) gave "Thank you." with log-probability -0.56 and no-speech 0.00.
-    assert recorder.is_hallucination(whisper_segment(-0.56), audio_at(0.0002))
+    assert not recorder.is_garbage(whisper_segment(-0.56))
+    assert recorder.is_silent(1.0, 31.0, -0.56, audio_at(0.0002))
 
 
 def test_quiet_speech_is_kept():
-    assert not recorder.is_hallucination(whisper_segment(-0.2), audio_at(0.0018))  # about -55 dBFS
+    assert not recorder.is_garbage(whisper_segment(-0.2))
+    assert not recorder.is_silent(1.0, 31.0, -0.2, audio_at(0.0018))  # about -55 dBFS
+
+
+def test_unsure_or_repetitive_text_is_garbage():
+    assert recorder.is_garbage(whisper_segment(-1.2))
+    assert recorder.is_garbage(SimpleNamespace(avg_logprob=-0.2, no_speech_prob=0.0, compression_ratio=2.6))
+
+
+def word(start, end, text, probability=0.9):
+    return SimpleNamespace(start=start, end=end, word=text, probability=probability)
+
+
+def test_split_on_pauses_gives_each_reply_its_own_time():
+    # Whisper returned a minute of short replies, separated by silence, as one segment.
+    seg_ = whisper_segment(-0.25, text=" Sent it yesterday. I agree. Yes.", words=[
+        word(13.2, 13.6, " Sent"), word(13.7, 14.0, " it"), word(14.1, 14.5, " yesterday."),
+        word(25.1, 25.4, " I"), word(25.5, 25.9, " agree."), word(70.0, 70.3, " Yes.")])
+    pieces = recorder.split_on_pauses(seg_)
+    assert [(p["start"], p["end"], p["text"]) for p in pieces] == [
+        (13.2, 14.5, "Sent it yesterday."), (25.1, 25.9, "I agree."), (70.0, 70.3, "Yes.")]
+    assert pieces[0]["words"][0] == (13.2, 13.6, " Sent")
+    assert pieces[0]["logprob"] == pytest.approx(math.log(0.9))
+
+
+def test_split_on_pauses_without_word_times_keeps_the_segment():
+    pieces = recorder.split_on_pauses(whisper_segment(-0.3, text=" Hello there."))
+    assert [(p["start"], p["end"], p["text"], p["logprob"]) for p in pieces] == [(1.0, 31.0, "Hello there.", -0.3)]
 
 
 TEAMS = {"ms-teams.exe", "msteams_8wekyb3d8bbwe"}
