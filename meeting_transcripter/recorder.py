@@ -25,6 +25,7 @@ import datetime as dt
 import json
 import logging
 import logging.handlers
+import math
 import os
 import queue
 import re
@@ -34,6 +35,7 @@ import sys
 import threading
 import time
 import wave
+from bisect import bisect_left
 from pathlib import Path
 
 import numpy as np
@@ -508,22 +510,43 @@ class Recording:
 # ---------------------------------------------------------------- transcription
 
 SILENCE_RMS = 0.0005  # -66 dBFS: room noise on a microphone, far below even quiet speech
+PAUSE_SECONDS = 1.5  # a longer pause between two words starts a new line
 
 
-def is_hallucination(seg, audio):
+def is_garbage(seg):
     """Whisper invents text on noise and quiet stretches (often echoing the hotwords);
-    those segments score a low average log-probability. Near-silence is never speech,
-    however confident Whisper is: a silent microphone track (-74 dBFS) gave "Thank you."
-    with log-probability -0.56 and no-speech probability 0.00."""
-    if seg.avg_logprob < -1.0 or seg.compression_ratio > 2.4:
-        return True
-    if seg.no_speech_prob > 0.6 and seg.avg_logprob < -0.5:
-        return True
-    clip = audio[int(seg.start * SAMPLE_RATE):int(seg.end * SAMPLE_RATE)]
+    those segments score a low average log-probability, repeat themselves or look like no speech."""
+    return (seg.avg_logprob < -1.0 or seg.compression_ratio > 2.4
+            or (seg.no_speech_prob > 0.6 and seg.avg_logprob < -0.5))
+
+
+def is_silent(start, end, logprob, audio):
+    """Near-silence is never speech, however confident Whisper is: a silent microphone track
+    (-74 dBFS) gave "Thank you." with log-probability -0.56 and no-speech probability 0.00."""
+    clip = audio[int(start * SAMPLE_RATE):int(end * SAMPLE_RATE)]
     if clip.size == 0:
         return False
     rms = float(np.sqrt(np.mean(clip ** 2)))
-    return rms < SILENCE_RMS or (rms < 0.003 and seg.avg_logprob < -0.7)
+    return rms < SILENCE_RMS or (rms < 0.003 and logprob < -0.7)
+
+
+def split_on_pauses(seg, gap=PAUSE_SECONDS):
+    """With vad_filter, Whisper glues speech separated by long silences into one segment: a track of
+    short replies ("Yes." ... "Sent it yesterday." ... "I agree.") came back as one segment from 1.4 s to 92 s.
+    Split a segment wherever two words are more than `gap` s apart, so each reply keeps its own time.
+    Pieces: {start, end, text, words: [(start, end, word)], logprob: mean log word probability}."""
+    words = [w for w in seg.words or [] if w.word.strip()]
+    if not words:
+        return [{"start": seg.start, "end": seg.end, "text": seg.text.strip(), "words": [],
+                 "logprob": seg.avg_logprob}]
+    groups = [[words[0]]]
+    for w in words[1:]:
+        if w.start - groups[-1][-1].end > gap:
+            groups.append([])
+        groups[-1].append(w)
+    return [{"start": g[0].start, "end": g[-1].end, "text": "".join(w.word for w in g).strip(),
+             "words": [(w.start, w.end, w.word) for w in g],
+             "logprob": sum(math.log(max(w.probability, 1e-6)) for w in g) / len(g)} for g in groups]
 
 
 def transcribe(tracks, cfg):
@@ -544,12 +567,15 @@ def transcribe(tracks, cfg):
             segments = []
             for speaker, audio in tracks.items():
                 segs, _ = model.transcribe(audio, language=language, vad_filter=True, beam_size=5,
-                                           condition_on_previous_text=False,
+                                           condition_on_previous_text=False, word_timestamps=True,
                                            hotwords=cfg.get("hotwords") or None)
                 for s in segs:
-                    text = s.text.strip()
-                    if text and not is_hallucination(s, audio):
-                        segments.append({"speaker": speaker, "start": s.start, "end": s.end, "text": text})
+                    if not s.text.strip() or is_garbage(s):
+                        continue
+                    for p in split_on_pauses(s):
+                        if p["text"] and not is_silent(p["start"], p["end"], p["logprob"], audio):
+                            segments.append({"speaker": speaker, "start": p["start"], "end": p["end"],
+                                             "text": p["text"], "words": p["words"]})
             del model
             return segments, language
         except Exception:
@@ -561,19 +587,44 @@ def transcribe(tracks, cfg):
 WORD = re.compile(r"\w+")
 
 
-def drop_echo(mine, theirs, window=2.0):
-    """On speakers the mic also hears the call. Drop mic segments whose words were
-    mostly spoken in the call audio at the same moment."""
+def word_pairs(text):
+    words = WORD.findall(text.lower())
+    return set(zip(words, words[1:], strict=False))
+
+
+def drop_echo(mine, theirs, window=2.0, lag=1.0):
+    """On speakers the mic also hears the call. Drop mic segments that are mostly a copy of the call audio.
+    Shared words are not enough: people talking about the same thing use the same words, and a long mic
+    segment of short replies once matched 70% of the other side's words over its span and was lost.
+    A copy has the same words at the same moment: with word timestamps, each word also in the call audio
+    within `lag` s; without them, the same word pairs within `window` s."""
+    heard = {}
+    for o in theirs:
+        for start, _, word in o.get("words") or []:
+            for w in WORD.findall(word.lower()):
+                heard.setdefault(w, []).append(start)
+    for times in heard.values():
+        times.sort()
+
+    def was_heard(w, t):
+        times = heard.get(w, [])
+        i = bisect_left(times, t - lag)
+        return i < len(times) and times[i] <= t + lag
+
     kept = []
     for s in mine:
-        words = set(WORD.findall(s["text"].lower()))
-        near = set()
-        for o in theirs:
-            if o["start"] < s["end"] + window and o["end"] > s["start"] - window:
-                near |= set(WORD.findall(o["text"].lower()))
-        if len(words) >= 3 and len(words & near) / len(words) >= 0.7:
-            continue
-        kept.append(s)
+        if s.get("words") and heard:
+            words = [(start, w) for start, _, word in s["words"] for w in WORD.findall(word.lower())]
+            echo = len(words) >= 3 and sum(was_heard(w, t) for t, w in words) / len(words) >= 0.7
+        else:
+            pairs = word_pairs(s["text"])
+            near = set()
+            for o in theirs:
+                if o["start"] < s["end"] + window and o["end"] > s["start"] - window:
+                    near |= word_pairs(o["text"])
+            echo = len(pairs) >= 2 and len(pairs & near) / len(pairs) >= 0.7
+        if not echo:
+            kept.append(s)
     return kept
 
 
